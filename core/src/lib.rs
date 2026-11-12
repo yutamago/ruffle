@@ -71,6 +71,20 @@ pub use swf;
 /// of the times given to `Player::tick`) instead of the wall clock.
 pub static DETERMINISTIC_GET_TIMER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// ffx-swf patch: `DisplayObject.width` / `height` (the script bounds)
+/// computed in floating point from the untransformed twips, without
+/// rounding each transformed corner to whole twips, as Iggy's player
+/// reports them.
+pub static IGGY_FLOAT_BOUNDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// ffx-swf patch: objects drawn through the bitmap cache (filters,
+/// `cacheAsBitmap`) keep their sub-pixel position, as Iggy's GDraw, which
+/// draws them into screen-sized targets, does; Flash Player and stock
+/// Ruffle move the contents to the cache's whole-pixel origin.
+pub static IGGY_FILTER_PHASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 pub use swf::Color;
 pub use ttf_parser;
 

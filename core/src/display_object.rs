@@ -112,6 +112,10 @@ pub struct BitmapCache {
 
     /// Whether we warned that this bitmap was too large to be cached
     warned_for_oversize: bool,
+
+    /// ffx-swf patch (`IGGY_FILTER_PHASE`): the sub-pixel position (twips
+    /// 0..19 each way) the contents were drawn at.
+    phase: (i32, i32),
 }
 
 impl BitmapCache {
@@ -124,7 +128,9 @@ impl BitmapCache {
     }
 
     fn is_dirty(&self, other: &Matrix, source_width: u32, source_height: u32) -> bool {
-        self.matrix_a != other.a
+        let phase = filter_phase_of(other);
+        self.phase != phase
+            || self.matrix_a != other.a
             || self.matrix_b != other.b
             || self.matrix_c != other.c
             || self.matrix_d != other.d
@@ -146,6 +152,7 @@ impl BitmapCache {
         draw_offset: Point<i32>,
         swf_version: u8,
     ) {
+        self.phase = filter_phase_of(&matrix);
         self.matrix_a = matrix.a;
         self.matrix_b = matrix.b;
         self.matrix_c = matrix.c;
@@ -1000,9 +1007,19 @@ pub fn render_base<'gc>(
         let swf_version = this.swf_version();
         filters.retain(|f| !f.impotent());
 
+        // ffx-swf patch (IGGY_FILTER_PHASE): keep the contents' sub-pixel
+        // position inside the cache, which is then drawn back at whole
+        // pixels, instead of moving the contents to the cache's origin
+        let (px, py) = filter_phase(&bounds);
         if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
-            let width = bounds.width().to_pixels().ceil().max(0.0);
-            let height = bounds.height().to_pixels().ceil().max(0.0);
+            let width = (bounds.width() + Twips::new(px))
+                .to_pixels()
+                .ceil()
+                .max(0.0);
+            let height = (bounds.height() + Twips::new(py))
+                .to_pixels()
+                .ceil()
+                .max(0.0);
             if width <= u16::MAX as f64 && height <= u16::MAX as f64 {
                 let width = width as u32;
                 let height = height as u32;
@@ -1076,10 +1093,13 @@ pub fn render_base<'gc>(
         // In order to render an object to a texture, we need to draw its entire bounds.
         // Calculate the offset from tx/ty in order to accommodate any drawings that extend the bounds
         // negatively
-        let offset_x = cache_info.bounds.x_min - cache_info.base_transform.matrix.tx
-            + Twips::from_pixels_i32(cache_info.draw_offset.x);
-        let offset_y = cache_info.bounds.y_min - cache_info.base_transform.matrix.ty
-            + Twips::from_pixels_i32(cache_info.draw_offset.y);
+        let (px, py) = filter_phase(&cache_info.bounds);
+        let offset_x =
+            cache_info.bounds.x_min - Twips::new(px) - cache_info.base_transform.matrix.tx
+                + Twips::from_pixels_i32(cache_info.draw_offset.x);
+        let offset_y =
+            cache_info.bounds.y_min - Twips::new(py) - cache_info.base_transform.matrix.ty
+                + Twips::from_pixels_i32(cache_info.draw_offset.y);
 
         if cache_info.dirty {
             let mut transform_stack = TransformStack::new();
@@ -1418,6 +1438,74 @@ pub trait TDisplayObject<'gc>:
     /// the overall AABB.
     ///
     /// The `mode` parameter indicates which kind of bounds to return.
+    /// ffx-swf patch (`IGGY_FLOAT_BOUNDS`): the script bounds in the
+    /// parent's space as `[x_min, y_min, x_max, y_max]` in twips, in `f64`:
+    /// [`Self::bounds_with_transform`] without rounding to twips.
+    #[no_dynamic]
+    fn float_local_bounds(self) -> Option<[f64; 4]> {
+        self.float_bounds_with_transform(&float_matrix(&self.base().matrix()))
+    }
+
+    /// The untransformed script bounds' width and height in pixels (what
+    /// the `width` / `height` setters scale against): in `f64` with
+    /// `IGGY_FLOAT_BOUNDS` (ffx-swf patch), else from the twips bounds.
+    #[no_dynamic]
+    fn script_size(self) -> (f64, f64) {
+        if crate::IGGY_FLOAT_BOUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            return self
+                .float_bounds_with_transform(&identity)
+                .map_or((0.0, 0.0), |b| ((b[2] - b[0]) / 20.0, (b[3] - b[1]) / 20.0));
+        }
+        let object_bounds = self.bounds(BoundsMode::Script);
+        (
+            object_bounds.width().to_pixels(),
+            object_bounds.height().to_pixels(),
+        )
+    }
+
+    /// See [`Self::float_local_bounds`].
+    #[no_dynamic]
+    fn float_bounds_with_transform(self, m: &[f64; 6]) -> Option<[f64; 4]> {
+        if let Some(scroll_rect) = self.scroll_rect() {
+            return float_rect(
+                m,
+                &Rectangle {
+                    x_min: Twips::ZERO,
+                    y_min: Twips::ZERO,
+                    x_max: scroll_rect.width(),
+                    y_max: scroll_rect.height(),
+                },
+            );
+        }
+        let mut bounds = float_rect(m, &self.self_bounds(BoundsMode::Script));
+        if let Some(ctr) = self.as_container() {
+            for child in ctr.iter_render_list() {
+                let c = float_matrix(&child.base().matrix());
+                let cm = [
+                    m[0] * c[0] + m[2] * c[1],
+                    m[1] * c[0] + m[3] * c[1],
+                    m[0] * c[2] + m[2] * c[3],
+                    m[1] * c[2] + m[3] * c[3],
+                    m[0] * c[4] + m[2] * c[5] + m[4],
+                    m[1] * c[4] + m[3] * c[5] + m[5],
+                ];
+                if let Some(b) = child.float_bounds_with_transform(&cm) {
+                    bounds = Some(match bounds {
+                        Some(a) => [
+                            a[0].min(b[0]),
+                            a[1].min(b[1]),
+                            a[2].max(b[2]),
+                            a[3].max(b[3]),
+                        ],
+                        None => b,
+                    });
+                }
+            }
+        }
+        bounds
+    }
+
     fn bounds_with_transform(self, matrix: &Matrix, mode: BoundsMode) -> Rectangle<Twips> {
         // A scroll rect completely overrides an object's bounds,
         // and can even grow the bounding box to be larger than the actual content
@@ -1736,6 +1824,11 @@ pub trait TDisplayObject<'gc>:
     /// Gets the pixel width of the AABB containing this display object in local space.
     /// Returned by the ActionScript `_width`/`width` properties.
     fn width(self) -> f64 {
+        if crate::IGGY_FLOAT_BOUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            return self
+                .float_local_bounds()
+                .map_or(0.0, |b| (b[2] - b[0]) / 20.0);
+        }
         self.local_bounds(BoundsMode::Script).width().to_pixels()
     }
 
@@ -1744,9 +1837,7 @@ pub trait TDisplayObject<'gc>:
     /// Set by the ActionScript `_width`/`width` properties.
     /// This does odd things on rotated clips to match the behavior of Flash.
     fn set_width(self, _context: &mut UpdateContext<'gc>, value: f64) {
-        let object_bounds = self.bounds(BoundsMode::Script);
-        let object_width = object_bounds.width().to_pixels();
-        let object_height = object_bounds.height().to_pixels();
+        let (object_width, object_height) = self.script_size();
         let aspect_ratio = object_height / object_width;
 
         let (target_scale_x, target_scale_y) = if object_width != 0.0 {
@@ -1784,6 +1875,11 @@ pub trait TDisplayObject<'gc>:
     /// Gets the pixel height of the AABB containing this display object in local space.
     /// Returned by the ActionScript `_height`/`height` properties.
     fn height(self) -> f64 {
+        if crate::IGGY_FLOAT_BOUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            return self
+                .float_local_bounds()
+                .map_or(0.0, |b| (b[3] - b[1]) / 20.0);
+        }
         self.local_bounds(BoundsMode::Script).height().to_pixels()
     }
 
@@ -1791,9 +1887,7 @@ pub trait TDisplayObject<'gc>:
     /// Set by the ActionScript `_height`/`height` properties.
     /// This does odd things on rotated clips to match the behavior of Flash.
     fn set_height(self, _context: &mut UpdateContext<'gc>, value: f64) {
-        let object_bounds = self.bounds(BoundsMode::Script);
-        let object_width = object_bounds.width().to_pixels();
-        let object_height = object_bounds.height().to_pixels();
+        let (object_width, object_height) = self.script_size();
         let aspect_ratio = object_width / object_height;
 
         let (target_scale_x, target_scale_y) = if object_height != 0.0 {
@@ -3332,5 +3426,66 @@ impl<'gc> DisplayObjectWeak<'gc> {
             DisplayObjectWeak::LoaderDisplay(ld) => ld.upgrade(mc).map(|ld| ld.into()),
             DisplayObjectWeak::Bitmap(b) => b.upgrade(mc).map(|ld| ld.into()),
         }
+    }
+}
+
+/// ffx-swf patch: a matrix as `f64` `[a, b, c, d, tx, ty]` (translation in twips).
+fn float_matrix(m: &Matrix) -> [f64; 6] {
+    [
+        f64::from(m.a),
+        f64::from(m.b),
+        f64::from(m.c),
+        f64::from(m.d),
+        f64::from(m.tx.get()),
+        f64::from(m.ty.get()),
+    ]
+}
+
+/// ffx-swf patch: a twips rectangle transformed by `m` without rounding.
+fn float_rect(m: &[f64; 6], r: &Rectangle<Twips>) -> Option<[f64; 4]> {
+    if !r.is_valid() {
+        return None;
+    }
+    let (x0, y0) = (f64::from(r.x_min.get()), f64::from(r.y_min.get()));
+    let (x1, y1) = (f64::from(r.x_max.get()), f64::from(r.y_max.get()));
+    let mut out = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for (x, y) in [(x0, y0), (x0, y1), (x1, y0), (x1, y1)] {
+        let px = m[0] * x + m[2] * y + m[4];
+        let py = m[1] * x + m[3] * y + m[5];
+        out = [
+            out[0].min(px),
+            out[1].min(py),
+            out[2].max(px),
+            out[3].max(py),
+        ];
+    }
+    Some(out)
+}
+
+/// ffx-swf patch: the sub-pixel part (twips 0..19) of a cached object's
+/// bounds with `IGGY_FILTER_PHASE`, else none.
+fn filter_phase(bounds: &Rectangle<Twips>) -> (i32, i32) {
+    if crate::IGGY_FILTER_PHASE.load(std::sync::atomic::Ordering::Relaxed) {
+        (
+            bounds.x_min.get().rem_euclid(20),
+            bounds.y_min.get().rem_euclid(20),
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+/// ffx-swf patch: the sub-pixel part of a translation, for the cache's
+/// dirtiness (`IGGY_FILTER_PHASE`).
+fn filter_phase_of(m: &Matrix) -> (i32, i32) {
+    if crate::IGGY_FILTER_PHASE.load(std::sync::atomic::Ordering::Relaxed) {
+        (m.tx.get().rem_euclid(20), m.ty.get().rem_euclid(20))
+    } else {
+        (0, 0)
     }
 }
